@@ -510,3 +510,103 @@ for (const scrollbarWidth of [null, 15]) {
     await expectBalancedMargins(1);
   });
 }
+
+for (const mode of ['width', 'text'] as const) {
+  test(`scales a fitted page in step with the workspace tray (fit ${mode})`, async ({ page }) => {
+    await openBook(page);
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await fit(page, mode);
+    await goToPage(page, 2);
+    // Sample what is painted on every frame: the bridge copy while it is
+    // showing, otherwise the live page.
+    const sampleTransition = () => page.evaluate(() => new Promise<Array<{ bridged: boolean; width: number; left: number; top: number }>>((resolve) => {
+      const samples: Array<{ bridged: boolean; width: number; left: number; top: number }> = [];
+      const start = performance.now();
+      const visibleIndex = () => {
+        const viewport = document.querySelector('.reader-document [data-viewer-framing-viewport]')!.getBoundingClientRect();
+        let best = '1';
+        let bestArea = 0;
+        for (const element of document.querySelectorAll<HTMLElement>('.reader-document .pdf-workspace__page')) {
+          const rect = element.getBoundingClientRect();
+          const area = Math.max(0, Math.min(rect.bottom, viewport.bottom) - Math.max(rect.top, viewport.top))
+            * Math.max(0, Math.min(rect.right, viewport.right) - Math.max(rect.left, viewport.left));
+          if (area > bestArea) { bestArea = area; best = element.dataset.pageIndex!; }
+        }
+        return best;
+      };
+      const index = visibleIndex();
+      const frame = () => {
+        const copy = document.querySelector(`[data-viewer-resize-bridge] [data-viewer-resize-bridge-page="${index}"]`);
+        const live = document.querySelector(`.reader-document .pdf-workspace__page[data-page-index="${index}"]`)!;
+        const rect = (copy ?? live).getBoundingClientRect();
+        samples.push({ bridged: copy !== null, width: rect.width, left: rect.left, top: rect.top });
+        if (performance.now() - start < 900) requestAnimationFrame(frame);
+        else resolve(samples);
+      };
+      frame();
+    }));
+    const expectContinuous = (samples: Array<{ bridged: boolean; width: number; left: number; top: number }>) => {
+      const first = samples[0]!;
+      const last = samples.at(-1)!;
+      expect(samples.some(sample => sample.bridged)).toBe(true);
+      expect(last.bridged).toBe(false);
+      // The painted page passes through intermediate scales instead of
+      // jumping once from the old width to the new one. Headless Chromium
+      // paints this 160ms slide in as few as four frames.
+      const between = samples.filter(sample => (
+        Math.min(first.width, last.width) + 4 < sample.width
+        && sample.width < Math.max(first.width, last.width) - 4
+      ));
+      expect(between.length).toBeGreaterThanOrEqual(2);
+      // The scale only travels toward its destination: no snap back to the
+      // old size when the copy hands over to the live page. (Frame-to-frame
+      // step size is not asserted: the copy animates on the compositor, and
+      // main-thread samples can skip frames that were painted.)
+      const direction = Math.sign(last.width - first.width);
+      for (let index = 1; index < samples.length; index += 1) {
+        expect(direction * (samples[index]!.width - samples[index - 1]!.width)).toBeGreaterThan(-1);
+      }
+      expect(Math.abs(last.left - samples.findLast(sample => sample.bridged)!.left)).toBeLessThan(2);
+      expect(Math.abs(last.top - samples.findLast(sample => sample.bridged)!.top)).toBeLessThan(2);
+    };
+
+    const workspace = page.locator('#reader-tools-workspace');
+    const opening = sampleTransition();
+    await page.getByRole('button', { name: 'Show Workspace', exact: true }).click();
+    const opened = await opening;
+    await expect(workspace).toHaveAttribute('data-tools-workspace-open', 'true');
+    expect(opened.at(-1)!.width).toBeLessThan(opened[0]!.width - 50);
+    expectContinuous(opened);
+
+    const closing = sampleTransition();
+    await page.getByRole('group', { name: 'Workspace trays', exact: true }).getByRole('button', { name: 'Hide Workspace', exact: true }).click();
+    const closed = await closing;
+    await expect(workspace).toHaveAttribute('data-tools-workspace-open', 'false');
+    expect(closed.at(-1)!.width).toBeGreaterThan(closed[0]!.width + 50);
+    expectContinuous(closed);
+    await expect(page.locator('[data-viewer-resize-bridge]')).toHaveCount(0);
+    await expect(page.locator('.reader-document [data-viewer-framing-content]')).not.toHaveCSS('opacity', '0');
+  });
+}
+
+test('leaves a custom zoom still while the workspace tray slides', async ({ page }) => {
+  await openBook(page);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  const zoom = page.getByRole('textbox', { name: /^Current zoom/u });
+  await zoom.fill('150');
+  await zoom.press('Enter');
+  await expect.poll(() => scale(page)).toBeCloseTo(1.5, 3);
+  const bridged = page.evaluate(() => new Promise<boolean>((resolve) => {
+    let seen = false;
+    const start = performance.now();
+    const frame = () => {
+      seen ||= document.querySelector('[data-viewer-resize-bridge]') !== null;
+      if (performance.now() - start < 600) requestAnimationFrame(frame);
+      else resolve(seen);
+    };
+    frame();
+  }));
+  await page.getByRole('button', { name: 'Show Workspace', exact: true }).click();
+  expect(await bridged).toBe(false);
+  await expect.poll(() => scale(page)).toBeCloseTo(1.5, 3);
+});

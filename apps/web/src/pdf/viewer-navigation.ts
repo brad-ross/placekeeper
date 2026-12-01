@@ -1,4 +1,4 @@
-import type { WaitForSettledViewerGeometry } from './viewer-framing.js';
+import type { ViewerRunway, WaitForSettledViewerGeometry } from './viewer-framing.js';
 
 export interface PdfNaturalPoint {
   readonly x: number;
@@ -81,6 +81,15 @@ export interface PdfFitState {
   readonly fallback: boolean;
 }
 
+/** Where the most visible page lands if the active fit runs against the live reading area. */
+export interface PdfFitPreview {
+  readonly pageIndex: number;
+  readonly zoom: number;
+  readonly currentZoom: number;
+  /** Predicted client rect of the page after the fit. */
+  readonly pageRect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number };
+}
+
 export interface ViewerNavigationControls {
   captureLocation(mode?: PdfLocationCaptureMode): PdfViewerLocation | null;
   /** Clamps a neutral location to the current document without moving the viewer. */
@@ -89,6 +98,8 @@ export interface ViewerNavigationControls {
   fitToWidth(waitForSettledGeometry?: WaitForSettledViewerGeometry): Promise<boolean>;
   fitToMode?(mode: PdfFitMode, waitForSettledGeometry?: WaitForSettledViewerGeometry): Promise<boolean>;
   refit?(waitForSettledGeometry?: WaitForSettledViewerGeometry): Promise<boolean>;
+  /** Predicts the active fit's result for the current (or a pending) runway without moving the viewer. */
+  previewFit?(input?: { readonly runway?: ViewerRunway }): PdfFitPreview | null;
   getFitState?(): PdfFitState;
   subscribeFitState?(listener: () => void): () => void;
   /** Manual intent releases fit ownership even when the requested scale is unchanged. */

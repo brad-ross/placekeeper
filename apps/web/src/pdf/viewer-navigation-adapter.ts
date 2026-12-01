@@ -41,6 +41,7 @@ import {
   type PdfViewerLocation,
   type ViewerNavigationControls,
   type PdfFitMode,
+  type PdfFitPreview,
   type PdfFitState,
 } from './viewer-navigation.js';
 
@@ -606,9 +607,12 @@ export function createViewerNavigation(
     return core.documents[viewer.documentId]?.document === viewer.document;
   };
 
+  // A fit preview measures against the runway a workspace is about to
+  // publish, before the asynchronous framing pass commits it.
+  let runwayOverride: ViewerRunway | null = null;
   const currentRunway = (): ViewerRunway => {
     try {
-      const runway = options.runway?.() ?? { right: 0, bottom: 0 };
+      const runway = runwayOverride ?? options.runway?.() ?? { right: 0, bottom: 0 };
       return {
         right: Number.isFinite(runway.right) ? Math.max(0, runway.right) : 0,
         bottom: Number.isFinite(runway.bottom) ? Math.max(0, runway.bottom) : 0,
@@ -1317,6 +1321,185 @@ export function createViewerNavigation(
     return {};
   }
 
+  /**
+   * Predicts where the most visible page lands if the active fit runs against
+   * the live reading area now. It mirrors fitToMode's scale and anchor choice
+   * without mutating the viewer, so a caller can animate toward the result
+   * while the real fit waits for its settled geometry.
+   */
+  const previewFit = (input: { readonly runway?: ViewerRunway } = {}): PdfFitPreview | null => {
+    const viewer = activeViewer();
+    if (!viewer || !(fitState.active || pendingFit !== null)) return null;
+    const mode = pendingFit?.mode ?? fitState.effectiveMode;
+    runwayOverride = input.runway ?? null;
+    try {
+      return predictFit(viewer, mode);
+    } catch {
+      // The preview only steers an animation; the real fit stays authoritative.
+      return null;
+    } finally {
+      runwayOverride = null;
+    }
+  };
+
+  const predictFit = (viewer: ActiveViewer, mode: PdfFitMode): PdfFitPreview | null => {
+    const origin = captureLocation();
+    const visible = mostVisibleMountedPageIndex(viewer);
+    if (origin === null || visible === null) return null;
+    const geometry = pageGeometry(viewer, visible.pageIndex, visible);
+    if (geometry === null) return null;
+    const { page, viewportRect, pageRect, rotation, viewportElement } = geometry;
+    let currentZoom: number;
+    try {
+      currentZoom = viewer.zoom.getState().currentZoomLevel;
+    } catch {
+      return null;
+    }
+    const readingSnapshot = options.readingLayout?.getSnapshot();
+    const textWidth = mode === 'text' && readingSnapshot?.bounds
+      ? representativeReadingWidth(viewer.pages, readingSnapshot.bounds, viewer.documentRotation)
+      : null;
+    if (mode === 'text' && textWidth === null && readingSnapshot?.bounds === undefined) return null;
+    const effectiveMode: PdfFitMode = mode === 'text' && textWidth === null ? 'width' : mode;
+    const margins = effectiveMode === 'text'
+      ? options.fitTextMargins?.() ?? { left: 36, right: 36 }
+      : fitWidthMargins(viewer);
+    const rotatedPage = transformSize(page.size, rotation, 1);
+    const zoom = fitZoomForMode(effectiveMode, viewportRect, (margins.left + margins.right) / 2, rotatedPage, textWidth, viewer.viewportGap);
+    if (zoom === null) return null;
+    const readingBounds = effectiveMode === 'text' ? readingSnapshot?.bounds?.[visible.pageIndex] : null;
+    const center = readingBounds
+      ? { x: readingBounds.origin.x + readingBounds.size.width / 2, y: readingBounds.origin.y + readingBounds.size.height / 2 }
+      : { x: page.size.width / 2, y: page.size.height / 2 };
+    const originAnchor = origin.pageIndex === visible.pageIndex
+      ? origin.anchor
+      : { x: page.size.width / 2, y: page.size.height / 2 };
+    const anchor = effectiveMode === 'page' ? center
+      : rotation === Rotation.Degree90 || rotation === Rotation.Degree270
+        ? { x: originAnchor.x, y: center.y }
+        : { x: center.x, y: originAnchor.y };
+    const yPercent = effectiveMode === 'page' || origin.pageIndex !== visible.pageIndex
+      ? 50
+      : origin.alignment.yPercent;
+    const xPercent = 50 + 50 * (margins.left - margins.right) / viewportRect.width;
+    const target = {
+      x: viewportRect.left + viewportRect.width * xPercent / 100,
+      y: viewportRect.top + viewportRect.height * yPercent / 100,
+    };
+    const scaledAnchor = transformPosition(page.size, anchor, rotation, zoom);
+    const scaledPage = transformSize(page.size, rotation, zoom);
+    // Native scrolling clamps the fit's correction. Estimate the page's
+    // layout position at the new scale with the current scroll offsets,
+    // then limit the correction to the reachable scroll range.
+    const ratio = zoom / currentZoom;
+    const scrollportBounds = viewportElement.getBoundingClientRect();
+    const scrollportLeft = scrollportBounds.left + viewportElement.clientLeft;
+    const scrollportTop = scrollportBounds.top + viewportElement.clientTop;
+    const before = viewer.scroll.getRectPositionForPage?.(visible.pageIndex, { origin: { x: 0, y: 0 }, size: page.size }, currentZoom, rotation);
+    const after = viewer.scroll.getRectPositionForPage?.(visible.pageIndex, { origin: { x: 0, y: 0 }, size: page.size }, zoom, rotation);
+    const shift = before && after
+      ? { x: after.origin.x - before.origin.x, y: after.origin.y - before.origin.y }
+      : { x: (pageRect.left - scrollportLeft + viewportElement.scrollLeft) * (ratio - 1), y: (pageRect.top - scrollportTop + viewportElement.scrollTop) * (ratio - 1) };
+    // The scrollport's padding eases toward the new layout's gutters, and
+    // text alignment pads the content in proportion to the scale.
+    const padding = pendingPaddingShift(viewportElement);
+    const contentElement = viewportElement.querySelector<HTMLElement>('[data-viewer-framing-content]');
+    const contentStyle = contentElement ? getComputedStyle(contentElement) : null;
+    const contentPadding = {
+      left: Number.parseFloat(contentStyle?.paddingLeft ?? '') || 0,
+      right: Number.parseFloat(contentStyle?.paddingRight ?? '') || 0,
+    };
+    // Text alignment also offsets each page by a scaled transform.
+    const pageElement = viewportElement.querySelector<HTMLElement>(pageSelector(visible.pageIndex));
+    const pageTransform = pageElement ? new DOMMatrixReadOnly(getComputedStyle(pageElement).transform).e : 0;
+    const pageOffsetX = Number.isFinite(pageTransform) ? pageTransform : 0;
+    const layoutLeft = pageRect.left + shift.x + padding.left
+      + (contentPadding.left + pageOffsetX) * (ratio - 1);
+    const layoutTop = pageRect.top + shift.y + padding.top;
+    // Page sizes and gaps scale with zoom; the scrollport padding does not.
+    let total: { readonly width: number; readonly height: number } | undefined;
+    try {
+      total = viewer.scroll.getLayout?.().totalContentSize;
+    } catch {
+      total = undefined;
+    }
+    const viewportStyle = getComputedStyle(viewportElement);
+    const scrollWidth = total
+      ? Number.parseFloat(viewportStyle.paddingLeft) + padding.left
+        + (total.width * zoom) + (contentPadding.left + contentPadding.right) * ratio
+        + Number.parseFloat(viewportStyle.paddingRight) + padding.right
+      : viewportElement.scrollWidth * ratio;
+    const scrollHeight = total
+      ? viewportElement.scrollHeight + total.height * (zoom - currentZoom)
+      : viewportElement.scrollHeight * ratio;
+    const maximumLeft = Math.max(0, scrollWidth - viewportElement.clientWidth);
+    const maximumTop = Math.max(0, scrollHeight - viewportElement.clientHeight);
+    // Content narrower than the scrollport is centred in its padding box
+    // rather than positioned by scrolling.
+    const finalPadding = {
+      left: Number.parseFloat(viewportStyle.paddingLeft) + padding.left,
+      right: Number.parseFloat(viewportStyle.paddingRight) + padding.right,
+    };
+    const centred = total !== undefined && scrollWidth <= viewportElement.clientWidth;
+    const scrollLeft = centred
+      ? 0
+      : clamp(viewportElement.scrollLeft + layoutLeft - (target.x - scaledAnchor.x), 0, maximumLeft);
+    const predictedLeft = centred
+      ? scrollportLeft + finalPadding.left
+        + (viewportElement.clientWidth - finalPadding.left - finalPadding.right - scaledPage.width) / 2
+        + pageOffsetX * ratio
+      : layoutLeft - (scrollLeft - viewportElement.scrollLeft);
+    const scrollTop = clamp(viewportElement.scrollTop + layoutTop - (target.y - scaledAnchor.y), 0, maximumTop);
+    return {
+      pageIndex: visible.pageIndex,
+      zoom,
+      currentZoom,
+      pageRect: {
+        left: predictedLeft,
+        top: layoutTop - (scrollTop - viewportElement.scrollTop),
+        width: scaledPage.width,
+        height: scaledPage.height,
+      },
+    };
+  };
+
+  /** Remaining travel of a running padding transition on the scrollport. */
+  const pendingPaddingShift = (element: HTMLElement) => {
+    const shift = { left: 0, right: 0, top: 0 };
+    const style = getComputedStyle(element);
+    for (const animation of element.getAnimations?.() ?? []) {
+      if (typeof CSSTransition === 'undefined' || !(animation instanceof CSSTransition)) continue;
+      const side = animation.transitionProperty === 'padding-left' ? 'left'
+        : animation.transitionProperty === 'padding-right' ? 'right'
+          : animation.transitionProperty === 'padding-top' ? 'top' : null;
+      if (side === null) continue;
+      const property = side === 'left' ? 'paddingLeft' : side === 'right' ? 'paddingRight' : 'paddingTop';
+      const keyframes = animation.effect instanceof KeyframeEffect ? animation.effect.getKeyframes() : [];
+      const end = Number.parseFloat(String(keyframes.at(-1)?.[property] ?? ''));
+      const now = Number.parseFloat(style[property]);
+      if (Number.isFinite(end) && Number.isFinite(now)) shift[side] = end - now;
+    }
+    return shift;
+  };
+
+  const fitZoomForMode = (
+    effectiveMode: PdfFitMode,
+    rect: EffectiveViewportRect,
+    gap: number,
+    rotatedPage: { readonly width: number; readonly height: number },
+    textWidth: number | null,
+    viewportGap: number,
+  ): number | null => {
+    const widthZoom = fitViewerWidthZoom({
+      viewportWidth: rect.width,
+      pageWidth: effectiveMode === 'text' ? textWidth! : rotatedPage.width,
+      viewportGap: gap,
+    });
+    if (effectiveMode !== 'page' || widthZoom === null) return widthZoom;
+    const heightZoom = fitViewerWidthZoom({ viewportWidth: rect.height, pageWidth: rotatedPage.height, viewportGap });
+    return heightZoom === null ? null : Math.min(widthZoom, heightZoom);
+  };
+
   const fitToMode = async (
     mode: PdfFitMode,
     waitForSettledGeometry?: WaitForSettledViewerGeometry,
@@ -1376,16 +1559,9 @@ export function createViewerNavigation(
       };
       const fitMargins = marginsForMode();
       const fitGap = (fitMargins.left + fitMargins.right) / 2;
-      const fitZoomFor = (rect: EffectiveViewportRect, gap: number) => {
-        const widthZoom = fitViewerWidthZoom({
-          viewportWidth: rect.width,
-          pageWidth: effectiveMode === 'text' ? textWidth! : rotatedPage.width,
-          viewportGap: gap,
-        });
-        if (effectiveMode !== 'page' || widthZoom === null) return widthZoom;
-        const heightZoom = fitViewerWidthZoom({ viewportWidth: rect.height, pageWidth: rotatedPage.height, viewportGap: viewer.viewportGap });
-        return heightZoom === null ? null : Math.min(widthZoom, heightZoom);
-      };
+      const fitZoomFor = (rect: EffectiveViewportRect, gap: number) => (
+        fitZoomForMode(effectiveMode, rect, gap, rotatedPage, textWidth, viewer.viewportGap)
+      );
       const requestedZoom = fitZoomFor(viewportRect, fitGap);
       if (requestedZoom === null || !operationIsCurrent(operation)) return false;
 
@@ -1951,6 +2127,7 @@ export function createViewerNavigation(
     applyLocation,
     fitToWidth,
     fitToMode,
+    previewFit,
     refit: (wait) => fitToMode(pendingFit?.mode ?? fitState.effectiveMode, wait, pendingFit?.selectedMode ?? fitState.selectedMode),
     getFitState,
     subscribeFitState(listener) {

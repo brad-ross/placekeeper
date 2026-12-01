@@ -1,0 +1,295 @@
+/**
+ * Visual continuity while a workspace tray changes the PDF reading width.
+ *
+ * A fitted page follows the reading width, but the real fit waits for the
+ * tray geometry to settle and then asks PDFium for one re-render at the new
+ * scale. Re-fitting on every animation frame would re-render on every frame.
+ * Instead, the bridge paints a copy of the pages as they were last drawn and
+ * scales that copy on the compositor in step with the tray, toward where the
+ * fit will place the page. The live viewer keeps its layout (only its paint
+ * is hidden), does its single real fit, and the copy is removed once the live
+ * page has reached its fitted scale.
+ */
+
+export interface ViewerRect {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface ViewerResizeSnapshot {
+  readonly viewport: HTMLElement;
+  readonly content: HTMLElement;
+  readonly pages: ReadonlyMap<number, { readonly rect: ViewerRect; readonly clone: HTMLElement }>;
+}
+
+export interface ViewerResizeBridgeOptions {
+  readonly snapshot: ViewerResizeSnapshot;
+  /** Page whose painted rect maps onto `to`. */
+  readonly pageIndex: number;
+  /** Predicted client rect of `pageIndex` once the fit has run. */
+  readonly to: ViewerRect;
+  readonly duration: number;
+  readonly easing: string;
+  /** True once the live viewer has finished its fit. */
+  isSettled(livePage: ViewerRect | null): boolean;
+  /** Give up and reveal the live viewer after this long. */
+  readonly maximumHoldMs?: number;
+  readonly onFinish?: () => void;
+}
+
+export interface ViewerResizeBridge {
+  /** Removes the copy immediately and reveals the live viewer. */
+  cancel(): void;
+  readonly finished: boolean;
+}
+
+const PAGE_SELECTOR = '[data-page-index]';
+const DEFAULT_MAXIMUM_HOLD_MS = 600;
+const CORRECTION_MS = 90;
+/** A sub-pixel or one-pixel difference is not worth a correction glide. */
+const LANDED_TOLERANCE_PX = 1.5;
+/** Mounted pages within this many viewport heights are copied, so a shrinking page reveals painted neighbours. */
+const CAPTURE_OVERSCAN = 1;
+
+function rectOf(element: Element): ViewerRect {
+  const rect = element.getBoundingClientRect();
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+}
+
+function scrollportRect(viewport: HTMLElement): ViewerRect {
+  const bounds = viewport.getBoundingClientRect();
+  return {
+    left: bounds.left + viewport.clientLeft,
+    top: bounds.top + viewport.clientTop,
+    width: viewport.clientWidth,
+    height: viewport.clientHeight,
+  };
+}
+
+/**
+ * Paint that the copy keeps after losing the attributes and page class its
+ * stylesheet rules select on (page chrome, highlight and mark styles).
+ */
+const PAINT_PROPERTIES = [
+  'background-color',
+  'background-image',
+  'box-shadow',
+  'border-top',
+  'border-right',
+  'border-bottom',
+  'border-left',
+  'border-radius',
+  'color',
+  'opacity',
+  'outline',
+  'mix-blend-mode',
+  'text-decoration',
+] as const;
+
+/**
+ * Copies a page for painting only. The reader and its tests locate pages,
+ * marks, and cursors through ids, data attributes, and the page class, so the
+ * copy carries none of them and cannot be mistaken for live content. The
+ * computed paint of every element that loses a styling hook is inlined first.
+ */
+function inertCopy(page: HTMLElement): HTMLElement {
+  const sources = [page, ...page.querySelectorAll<HTMLElement>('*')];
+  const clone = page.cloneNode(true) as HTMLElement;
+  const copies = [clone, ...clone.querySelectorAll<HTMLElement>('*')];
+  copies.forEach((copy, index) => {
+    const source = sources[index]!;
+    const styled = copy === clone || [...copy.attributes].some(({ name }) => name.startsWith('data-'));
+    if (styled) {
+      const computed = getComputedStyle(source);
+      for (const property of PAINT_PROPERTIES) {
+        copy.style.setProperty(property, computed.getPropertyValue(property));
+      }
+    }
+    for (const { name } of [...copy.attributes]) {
+      if (name === 'id' || name === 'tabindex' || name === 'role' || name.startsWith('data-') || name.startsWith('aria-')) {
+        copy.removeAttribute(name);
+      }
+    }
+  });
+  for (const transient of clone.querySelectorAll('.page-note-placement-cursor')) transient.remove();
+  clone.removeAttribute('class');
+  clone.setAttribute('data-viewer-resize-bridge-page', page.dataset.pageIndex ?? '');
+  // Canvas pixels are not part of a DOM clone.
+  const sourceCanvases = page.querySelectorAll('canvas');
+  const cloneCanvases = clone.querySelectorAll('canvas');
+  sourceCanvases.forEach((source, index) => {
+    const target = cloneCanvases[index];
+    if (!target || source.width === 0 || source.height === 0) return;
+    try {
+      target.getContext('2d')?.drawImage(source, 0, 0);
+    } catch {
+      // A tainted or lost canvas leaves its copy blank for one transition.
+    }
+  });
+  return clone;
+}
+
+/**
+ * Captures the painted pages. Call before the DOM changes that resize the
+ * reading area, for example from getSnapshotBeforeUpdate.
+ */
+export function captureViewerResizeSnapshot(root: ParentNode | null): ViewerResizeSnapshot | null {
+  const viewport = root?.querySelector<HTMLElement>('[data-viewer-framing-viewport]') ?? null;
+  const content = viewport?.querySelector<HTMLElement>('[data-viewer-framing-content]') ?? null;
+  if (!viewport || !content || viewport.clientWidth === 0 || viewport.clientHeight === 0) return null;
+  const clip = scrollportRect(viewport);
+  const overscan = clip.height * CAPTURE_OVERSCAN;
+  const pages = new Map<number, { rect: ViewerRect; clone: HTMLElement }>();
+  for (const page of content.querySelectorAll<HTMLElement>(PAGE_SELECTOR)) {
+    const pageIndex = Number(page.dataset.pageIndex);
+    if (!Number.isInteger(pageIndex)) continue;
+    const rect = rectOf(page);
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.top + rect.height < clip.top - overscan || rect.top > clip.top + clip.height + overscan) continue;
+    pages.set(pageIndex, { rect, clone: inertCopy(page) });
+  }
+  return pages.size === 0 ? null : { viewport, content, pages };
+}
+
+function transformBetween(from: ViewerRect, to: ViewerRect, origin: { left: number; top: number }) {
+  const scale = to.width / from.width;
+  const fromLeft = from.left - origin.left;
+  const fromTop = from.top - origin.top;
+  return {
+    scale,
+    x: to.left - origin.left - scale * fromLeft,
+    y: to.top - origin.top - scale * fromTop,
+  };
+}
+
+function cssTransform(transform: { scale: number; x: number; y: number }): string {
+  return `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`;
+}
+
+export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): ViewerResizeBridge | null {
+  const { snapshot } = options;
+  const from = snapshot.pages.get(options.pageIndex)?.rect;
+  const host = snapshot.viewport.parentElement;
+  if (!from || !host || !snapshot.viewport.isConnected || options.to.width <= 0 || from.width <= 0) return null;
+  const document = snapshot.viewport.ownerDocument;
+  const window = document.defaultView;
+  if (!window) return null;
+
+  const hostBounds = host.getBoundingClientRect();
+  const clip = scrollportRect(snapshot.viewport);
+  const layer = document.createElement('div');
+  layer.setAttribute('data-viewer-resize-bridge', '');
+  layer.setAttribute('aria-hidden', 'true');
+  layer.inert = true;
+  Object.assign(layer.style, {
+    position: 'absolute',
+    zIndex: '1',
+    left: `${clip.left - hostBounds.left}px`,
+    top: `${clip.top - hostBounds.top}px`,
+    width: `${clip.width}px`,
+    height: `${clip.height}px`,
+    overflow: 'hidden',
+    pointerEvents: 'none',
+    contain: 'strict',
+  } satisfies Partial<CSSStyleDeclaration>);
+  const stage = document.createElement('div');
+  Object.assign(stage.style, {
+    position: 'absolute',
+    left: '0',
+    top: '0',
+    width: '0',
+    height: '0',
+    transformOrigin: '0 0',
+    willChange: 'transform',
+  } satisfies Partial<CSSStyleDeclaration>);
+  for (const { rect, clone } of snapshot.pages.values()) {
+    Object.assign(clone.style, {
+      position: 'absolute',
+      left: `${rect.left - clip.left}px`,
+      top: `${rect.top - clip.top}px`,
+      width: `${rect.width}px`,
+      height: `${rect.height}px`,
+      margin: '0',
+      // The measured rect already includes the page's own offset transform.
+      transform: 'none',
+    } satisfies Partial<CSSStyleDeclaration>);
+    stage.append(clone);
+  }
+  layer.append(stage);
+  host.append(layer);
+
+  // Opacity keeps the live pages in layout, hit testing, and focus while the
+  // copy is painted in their place.
+  const contentOpacity = snapshot.content.style.opacity;
+  snapshot.content.style.opacity = '0';
+
+  const target = transformBetween(from, options.to, clip);
+  let current: Animation | null = stage.animate(
+    [{ transform: 'none' }, { transform: cssTransform(target) }],
+    { duration: options.duration, easing: options.easing, fill: 'forwards' },
+  );
+  let finished = false;
+  let frame = 0;
+  const startedAt = window.performance.now();
+  const maximumHoldMs = options.maximumHoldMs ?? DEFAULT_MAXIMUM_HOLD_MS;
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    window.cancelAnimationFrame(frame);
+    for (const type of ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const) {
+      window.removeEventListener(type, cancel, true);
+    }
+    current?.cancel();
+    current = null;
+    layer.remove();
+    snapshot.content.style.opacity = contentOpacity;
+    options.onFinish?.();
+  };
+  const cancel = () => finish();
+  for (const type of ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const) {
+    window.addEventListener(type, cancel, { capture: true, passive: true });
+  }
+
+  const livePageRect = (): ViewerRect | null => {
+    const page = snapshot.content.querySelector<HTMLElement>(`${PAGE_SELECTOR}[data-page-index="${options.pageIndex}"]`);
+    return page ? rectOf(page) : null;
+  };
+
+  let correcting = false;
+  const poll = () => {
+    if (finished) return;
+    if (!snapshot.viewport.isConnected) return finish();
+    const elapsed = window.performance.now() - startedAt;
+    const live = livePageRect();
+    const travelling = elapsed < options.duration;
+    if (!travelling && !correcting && options.isSettled(live)) {
+      // The live fit can land a little away from the prediction (scroll
+      // clamping, a late scrollbar). Glide the copy onto the live page instead
+      // of snapping, then hand over.
+      const landed = live !== null && Math.abs(live.left - options.to.left) <= LANDED_TOLERANCE_PX
+        && Math.abs(live.top - options.to.top) <= LANDED_TOLERANCE_PX
+        && Math.abs(live.width - options.to.width) <= LANDED_TOLERANCE_PX;
+      if (landed || live === null) return finish();
+      correcting = true;
+      const corrected = transformBetween(from, live, clip);
+      current?.cancel();
+      current = stage.animate(
+        [{ transform: cssTransform(target) }, { transform: cssTransform(corrected) }],
+        { duration: CORRECTION_MS, easing: 'ease-out', fill: 'forwards' },
+      );
+      current.finished.then(finish, finish);
+      return;
+    }
+    if (elapsed > options.duration + maximumHoldMs) return finish();
+    frame = window.requestAnimationFrame(poll);
+  };
+  frame = window.requestAnimationFrame(poll);
+
+  return {
+    cancel,
+    get finished() { return finished; },
+  };
+}
