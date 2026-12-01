@@ -56,12 +56,6 @@ function sameLayout(first: ReaderResizeLayout, second: ReaderResizeLayout): bool
     && first.bottomDockHeight === second.bottomDockHeight;
 }
 
-function nearRect(first: { left: number; top: number; width: number }, second: { left: number; top: number; width: number }): boolean {
-  return Math.abs(first.left - second.left) <= MOVE_TOLERANCE_PX
-    && Math.abs(first.top - second.top) <= MOVE_TOLERANCE_PX
-    && Math.abs(first.width - second.width) <= MOVE_TOLERANCE_PX;
-}
-
 function surfaceMotionMs(element: Element): number {
   const value = getComputedStyle(element).getPropertyValue('--reader-motion-surface').trim();
   const match = /^([\d.]+)(ms|s)$/u.exec(value);
@@ -79,8 +73,19 @@ export class ReaderResizeBridge extends Component<ReaderResizeBridgeProps> {
   private bridge: ViewerResizeBridge | null = null;
 
   override getSnapshotBeforeUpdate(previous: ReaderResizeBridgeProps): ViewerResizeSnapshot | null {
+    const { layout } = this.props;
+    if (sameLayout(previous.layout, layout)) return null;
+    const active = this.bridge !== null && !this.bridge.finished ? this.bridge : null;
+    this.bridge = null;
+    const snapshot = this.snapshotForChange(previous, active);
+    // A copy that will not be replaced would sit over a different layout.
+    if (snapshot === null) active?.cancel();
+    return snapshot;
+  }
+
+  private snapshotForChange(previous: ReaderResizeBridgeProps, active: ViewerResizeBridge | null): ViewerResizeSnapshot | null {
     const { layout, navigation } = this.props;
-    if (sameLayout(previous.layout, layout) || navigation?.previewFit === undefined) return null;
+    if (navigation?.previewFit === undefined) return null;
     if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return null;
     const fitState = navigation.getFitState?.();
     const follows = Boolean(fitState?.active || fitState?.pending || navigation.followsFitWidth?.());
@@ -88,12 +93,12 @@ export class ReaderResizeBridge extends Component<ReaderResizeBridgeProps> {
       openingFollowsFit: this.props.openingFollowsFit(),
       follows,
     })) return null;
-    // A second change while a copy is still showing would capture hidden live
-    // pages. Reveal the live viewer and let that change jump as before.
-    if (this.bridge && !this.bridge.finished) {
-      this.bridge.cancel();
-      this.bridge = null;
-      return null;
+    // A second change while a copy is still showing (a quick re-toggle)
+    // continues from the copy as painted; the live pages are hidden.
+    if (active) {
+      const painted = active.capturePainted();
+      active.cancel();
+      return painted;
     }
     return captureViewerResizeSnapshot(this.props.documentRoot());
   }
@@ -115,22 +120,33 @@ export class ReaderResizeBridge extends Component<ReaderResizeBridgeProps> {
     );
     if (!zoomChanges && !pageMoves) return;
     const navigation = this.props.navigation;
+    // Hand over only after the real fit has run (or the live page already has
+    // the fitted scale). Tray layout alone moves the live page too, so its
+    // position is no evidence that the fit landed.
+    let fitRan = false;
+    let fitPending = navigation?.getFitState?.().pending === true;
+    const unsubscribe = navigation?.subscribeFitState?.(() => {
+      const pending = navigation.getFitState?.().pending === true;
+      if (fitPending && !pending) fitRan = true;
+      fitPending = pending;
+    });
+    const root = snapshot.viewport.ownerDocument.documentElement;
+    delete root.dataset.viewerResizeBridgeEnd;
     this.bridge = startViewerResizeBridge({
       snapshot,
       pageIndex: preview.pageIndex,
       to: preview.pageRect,
       duration: surfaceMotionMs(snapshot.viewport),
       easing: 'ease-out',
-      // Settled once no fit is pending and the live page has reached the
-      // predicted rect, or the fit has visibly applied a different result.
-      // Tray motion alone only slides the live page sideways.
       isSettled: (current) => current !== null
         && navigation?.getFitState?.().pending !== true
-        && (nearRect(current, preview.pageRect) || (live !== undefined && (
-          Math.abs(current.width - live.width) > MOVE_TOLERANCE_PX
-          || Math.abs(current.top - live.top) > MOVE_TOLERANCE_PX
-        ))),
-      onFinish: () => { this.bridge = null; },
+        && (fitRan || (zoomChanges && Math.abs(current.width - preview.pageRect.width) <= MOVE_TOLERANCE_PX)),
+      onFinish: (reason) => {
+        unsubscribe?.();
+        // Exposed for diagnosis and acceptance tests.
+        root.dataset.viewerResizeBridgeEnd = reason;
+        this.bridge = null;
+      },
     });
   }
 

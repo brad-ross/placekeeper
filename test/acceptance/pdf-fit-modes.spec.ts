@@ -586,6 +586,8 @@ for (const mode of ['width', 'text'] as const) {
     expectContinuous(closed);
     await expect(page.locator('[data-viewer-resize-bridge]')).toHaveCount(0);
     await expect(page.locator('.reader-document [data-viewer-framing-content]')).not.toHaveCSS('opacity', '0');
+    // The copy handed over because the fit landed, not because it timed out.
+    expect(['landed', 'corrected']).toContain(await page.evaluate(() => document.documentElement.dataset.viewerResizeBridgeEnd));
   });
 }
 

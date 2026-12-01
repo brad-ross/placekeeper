@@ -1663,7 +1663,11 @@ export function ReaderShell(props: ReaderShellProps) {
         void refitCommand();
       }
     };
-    timer = setTimeout(refit, RESIZE_REFIT_DELAY_MS);
+    // Closing a docked tray is one discrete change, not a stream of resize
+    // events, so it fits without the resize debounce. The fit still waits
+    // for the tray's settled geometry; the resize bridge covers the slide.
+    const dockClosed = previous.dock !== null && dockedRightWidth === null && !stageResized && !heightResized;
+    timer = setTimeout(refit, dockClosed ? 0 : RESIZE_REFIT_DELAY_MS);
     return () => clearTimeout(timer);
   }, [stageWidth, stageHeight, bottomDockHeight, dockedRightWidth, props.viewer.viewerNavigation, refitCommand]);
   const beforeViewerAction = async () => {

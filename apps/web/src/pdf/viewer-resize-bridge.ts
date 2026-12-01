@@ -21,7 +21,12 @@ export interface ViewerRect {
 export interface ViewerResizeSnapshot {
   readonly viewport: HTMLElement;
   readonly content: HTMLElement;
-  readonly pages: ReadonlyMap<number, { readonly rect: ViewerRect; readonly clone: HTMLElement }>;
+  /** Painted rect, the copy, and the copy's own layout size (its paint may be scaled). */
+  readonly pages: ReadonlyMap<number, {
+    readonly rect: ViewerRect;
+    readonly clone: HTMLElement;
+    readonly size: { readonly width: number; readonly height: number };
+  }>;
 }
 
 export interface ViewerResizeBridgeOptions {
@@ -36,17 +41,27 @@ export interface ViewerResizeBridgeOptions {
   isSettled(livePage: ViewerRect | null): boolean;
   /** Give up and reveal the live viewer after this long. */
   readonly maximumHoldMs?: number;
-  readonly onFinish?: () => void;
+  readonly onFinish?: (reason: ViewerResizeBridgeEnd) => void;
 }
+
+/** Why the copy was removed: the fit landed, input or a new layout interrupted it, or the hold ran out. */
+export type ViewerResizeBridgeEnd = 'landed' | 'corrected' | 'interrupted' | 'timeout' | 'detached';
 
 export interface ViewerResizeBridge {
   /** Removes the copy immediately and reveals the live viewer. */
   cancel(): void;
+  /**
+   * The copy's pages where they are painted right now, so a layout change
+   * that arrives mid-transition can continue from what is on screen.
+   */
+  capturePainted(): ViewerResizeSnapshot | null;
   readonly finished: boolean;
 }
 
 const PAGE_SELECTOR = '[data-page-index]';
-const DEFAULT_MAXIMUM_HOLD_MS = 600;
+// Any wheel, pointer, or key input reveals the live viewer at once, so a
+// generous hold only matters when the fit itself is slow to land.
+const DEFAULT_MAXIMUM_HOLD_MS = 1500;
 const CORRECTION_MS = 90;
 /** A sub-pixel or one-pixel difference is not worth a correction glide. */
 const LANDED_TOLERANCE_PX = 1.5;
@@ -141,14 +156,14 @@ export function captureViewerResizeSnapshot(root: ParentNode | null): ViewerResi
   if (!viewport || !content || viewport.clientWidth === 0 || viewport.clientHeight === 0) return null;
   const clip = scrollportRect(viewport);
   const overscan = clip.height * CAPTURE_OVERSCAN;
-  const pages = new Map<number, { rect: ViewerRect; clone: HTMLElement }>();
+  const pages = new Map<number, { rect: ViewerRect; clone: HTMLElement; size: { width: number; height: number } }>();
   for (const page of content.querySelectorAll<HTMLElement>(PAGE_SELECTOR)) {
     const pageIndex = Number(page.dataset.pageIndex);
     if (!Number.isInteger(pageIndex)) continue;
     const rect = rectOf(page);
     if (rect.width <= 0 || rect.height <= 0) continue;
     if (rect.top + rect.height < clip.top - overscan || rect.top > clip.top + clip.height + overscan) continue;
-    pages.set(pageIndex, { rect, clone: inertCopy(page) });
+    pages.set(pageIndex, { rect, clone: inertCopy(page), size: { width: rect.width, height: rect.height } });
   }
   return pages.size === 0 ? null : { viewport, content, pages };
 }
@@ -204,16 +219,18 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
     transformOrigin: '0 0',
     willChange: 'transform',
   } satisfies Partial<CSSStyleDeclaration>);
-  for (const { rect, clone } of snapshot.pages.values()) {
+  for (const { rect, clone, size } of snapshot.pages.values()) {
     Object.assign(clone.style, {
       position: 'absolute',
       left: `${rect.left - clip.left}px`,
       top: `${rect.top - clip.top}px`,
-      width: `${rect.width}px`,
-      height: `${rect.height}px`,
+      width: `${size.width}px`,
+      height: `${size.height}px`,
       margin: '0',
-      // The measured rect already includes the page's own offset transform.
-      transform: 'none',
+      // The painted rect already includes the page's own offset transform;
+      // a copy taken mid-transition is scaled from its layout size.
+      transformOrigin: '0 0',
+      transform: size.width === rect.width ? 'none' : `scale(${rect.width / size.width})`,
     } satisfies Partial<CSSStyleDeclaration>);
     stage.append(clone);
   }
@@ -235,7 +252,7 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
   const startedAt = window.performance.now();
   const maximumHoldMs = options.maximumHoldMs ?? DEFAULT_MAXIMUM_HOLD_MS;
 
-  const finish = () => {
+  const finish = (reason: ViewerResizeBridgeEnd) => {
     if (finished) return;
     finished = true;
     window.cancelAnimationFrame(frame);
@@ -246,9 +263,9 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
     current = null;
     layer.remove();
     snapshot.content.style.opacity = contentOpacity;
-    options.onFinish?.();
+    options.onFinish?.(reason);
   };
-  const cancel = () => finish();
+  const cancel = () => finish('interrupted');
   for (const type of ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const) {
     window.addEventListener(type, cancel, { capture: true, passive: true });
   }
@@ -261,7 +278,7 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
   let correcting = false;
   const poll = () => {
     if (finished) return;
-    if (!snapshot.viewport.isConnected) return finish();
+    if (!snapshot.viewport.isConnected) return finish('detached');
     const elapsed = window.performance.now() - startedAt;
     const live = livePageRect();
     const travelling = elapsed < options.duration;
@@ -272,24 +289,39 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
       const landed = live !== null && Math.abs(live.left - options.to.left) <= LANDED_TOLERANCE_PX
         && Math.abs(live.top - options.to.top) <= LANDED_TOLERANCE_PX
         && Math.abs(live.width - options.to.width) <= LANDED_TOLERANCE_PX;
-      if (landed || live === null) return finish();
+      if (landed || live === null) return finish('landed');
       correcting = true;
-      const corrected = transformBetween(from, live, clip);
+      const landing = transformBetween(from, live, clip);
       current?.cancel();
       current = stage.animate(
-        [{ transform: cssTransform(target) }, { transform: cssTransform(corrected) }],
+        [{ transform: cssTransform(target) }, { transform: cssTransform(landing) }],
         { duration: CORRECTION_MS, easing: 'ease-out', fill: 'forwards' },
       );
-      current.finished.then(finish, finish);
+      const corrected = () => finish('corrected');
+      current.finished.then(corrected, corrected);
       return;
     }
-    if (elapsed > options.duration + maximumHoldMs) return finish();
+    if (elapsed > options.duration + maximumHoldMs) return finish('timeout');
     frame = window.requestAnimationFrame(poll);
   };
   frame = window.requestAnimationFrame(poll);
 
   return {
     cancel,
+    capturePainted() {
+      if (finished) return null;
+      const pages = new Map<number, { rect: ViewerRect; clone: HTMLElement; size: { width: number; height: number } }>();
+      for (const copy of stage.querySelectorAll<HTMLElement>(':scope > [data-viewer-resize-bridge-page]')) {
+        const pageIndex = Number(copy.dataset.viewerResizeBridgePage);
+        if (!Number.isInteger(pageIndex)) continue;
+        pages.set(pageIndex, {
+          rect: rectOf(copy),
+          clone: copy.cloneNode(true) as HTMLElement,
+          size: { width: copy.offsetWidth, height: copy.offsetHeight },
+        });
+      }
+      return pages.size === 0 ? null : { viewport: snapshot.viewport, content: snapshot.content, pages };
+    },
     get finished() { return finished; },
   };
 }
