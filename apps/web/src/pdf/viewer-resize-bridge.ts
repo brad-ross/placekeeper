@@ -103,6 +103,40 @@ const PAINT_PROPERTIES = [
   'text-decoration',
 ] as const;
 
+/** Layout properties an empty image stand-in needs to occupy the same box. */
+const IMAGE_BOX_PROPERTIES = [
+  'display', 'position', 'left', 'top', 'right', 'bottom', 'width', 'height',
+  'transform', 'transform-origin', 'pointer-events',
+] as const;
+
+/**
+ * Clones `source` without starting an image request that can fail. Page
+ * images are blob URLs that the viewer revokes as soon as they load. A copy
+ * of a loaded image is served from the document's image cache, but a copy of
+ * one still loading would request the URL again after it is revoked. Such an
+ * image has no pixels yet, so its copy is an empty box of the same size.
+ */
+function cloneWithoutImageLoads(source: Element, pairs: Array<[Element, Element]>): Element {
+  if (source instanceof HTMLImageElement && !(source.complete && source.naturalWidth > 0)) {
+    const box = source.ownerDocument.createElement('div');
+    for (const { name, value } of source.attributes) {
+      if (name !== 'src' && name !== 'srcset' && name !== 'alt' && name !== 'loading' && name !== 'decoding') {
+        box.setAttribute(name, value);
+      }
+    }
+    const computed = getComputedStyle(source);
+    for (const property of IMAGE_BOX_PROPERTIES) box.style.setProperty(property, computed.getPropertyValue(property));
+    pairs.push([source, box]);
+    return box;
+  }
+  const copy = source.cloneNode(false) as Element;
+  pairs.push([source, copy]);
+  for (const child of source.childNodes) {
+    copy.appendChild(child instanceof Element ? cloneWithoutImageLoads(child, pairs) : child.cloneNode(true));
+  }
+  return copy;
+}
+
 /**
  * Copies a page for painting only. The reader and its tests locate pages,
  * marks, and cursors through ids, data attributes, and the page class, so the
@@ -110,11 +144,10 @@ const PAINT_PROPERTIES = [
  * computed paint of every element that loses a styling hook is inlined first.
  */
 function inertCopy(page: HTMLElement): HTMLElement {
-  const sources = [page, ...page.querySelectorAll<HTMLElement>('*')];
-  const clone = page.cloneNode(true) as HTMLElement;
-  const copies = [clone, ...clone.querySelectorAll<HTMLElement>('*')];
-  copies.forEach((copy, index) => {
-    const source = sources[index]!;
+  const pairs: Array<[Element, Element]> = [];
+  const clone = cloneWithoutImageLoads(page, pairs) as HTMLElement;
+  for (const [source, copy] of pairs) {
+    if (!(copy instanceof HTMLElement || copy instanceof SVGElement)) continue;
     const styled = copy === clone || [...copy.attributes].some(({ name }) => name.startsWith('data-'));
     if (styled) {
       const computed = getComputedStyle(source);
@@ -127,23 +160,35 @@ function inertCopy(page: HTMLElement): HTMLElement {
         copy.removeAttribute(name);
       }
     }
-  });
+  }
   for (const transient of clone.querySelectorAll('.page-note-placement-cursor')) transient.remove();
   clone.removeAttribute('class');
   clone.setAttribute('data-viewer-resize-bridge-page', page.dataset.pageIndex ?? '');
-  // Canvas pixels are not part of a DOM clone.
-  const sourceCanvases = page.querySelectorAll('canvas');
-  const cloneCanvases = clone.querySelectorAll('canvas');
-  sourceCanvases.forEach((source, index) => {
-    const target = cloneCanvases[index];
-    if (!target || source.width === 0 || source.height === 0) return;
+  copyCanvasPixels(pairs);
+  return clone;
+}
+
+/** Canvas pixels are not part of a DOM clone. */
+function copyCanvasPixels(pairs: ReadonlyArray<readonly [Element, Element]>): void {
+  for (const [source, target] of pairs) {
+    if (!(source instanceof HTMLCanvasElement) || !(target instanceof HTMLCanvasElement)) continue;
+    if (source.width === 0 || source.height === 0) continue;
+    target.width = source.width;
+    target.height = source.height;
     try {
       target.getContext('2d')?.drawImage(source, 0, 0);
     } catch {
       // A tainted or lost canvas leaves its copy blank for one transition.
     }
-  });
-  return clone;
+  }
+}
+
+/** Copies an already inert bridge page, pixels included. */
+function copyBridgePage(page: HTMLElement): HTMLElement {
+  const pairs: Array<[Element, Element]> = [];
+  const copy = cloneWithoutImageLoads(page, pairs) as HTMLElement;
+  copyCanvasPixels(pairs);
+  return copy;
 }
 
 /**
@@ -316,7 +361,7 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
         if (!Number.isInteger(pageIndex)) continue;
         pages.set(pageIndex, {
           rect: rectOf(copy),
-          clone: copy.cloneNode(true) as HTMLElement,
+          clone: copyBridgePage(copy),
           size: { width: copy.offsetWidth, height: copy.offsetHeight },
         });
       }
