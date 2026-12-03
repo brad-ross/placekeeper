@@ -4,6 +4,7 @@ import { RenderLayer, useRenderCapability } from '@embedpdf/plugin-render/react'
 import { useEffect, useState, type ComponentProps } from 'react';
 import type { ViewerResourcePolicy } from './embedpdf-viewer.js';
 import { combinePageRotation } from './owned-overlay.js';
+import { revokeRasterUrl } from './raster-url-lifetime.js';
 
 /** Codex permits data images, but does not permit Blob image URLs. */
 export function subscribeNativeRaster(
@@ -49,7 +50,7 @@ export function subscribeBrowserRaster(
   let imageUrl: string | undefined;
   const release = () => {
     if (imageUrl === undefined) return;
-    urls.revokeObjectURL(imageUrl);
+    revokeRasterUrl(imageUrl, url => urls.revokeObjectURL(url));
     imageUrl = undefined;
   };
   task.wait(blob => {

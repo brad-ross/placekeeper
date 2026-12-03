@@ -11,6 +11,8 @@
  * page has reached its fitted scale.
  */
 
+import { holdRasterUrls } from './raster-url-lifetime.js';
+
 export interface ViewerRect {
   readonly left: number;
   readonly top: number;
@@ -63,6 +65,8 @@ const PAGE_SELECTOR = '[data-page-index]';
 // generous hold only matters when the fit itself is slow to land.
 const DEFAULT_MAXIMUM_HOLD_MS = 1500;
 const CORRECTION_MS = 90;
+/** Longer than any copy can show: its slide, the hold and a correction. */
+const RASTER_HOLD_MS = 3000;
 /** A sub-pixel or one-pixel difference is not worth a correction glide. */
 const LANDED_TOLERANCE_PX = 1.5;
 /** Mounted pages within this many viewport heights are copied, so a shrinking page reveals painted neighbours. */
@@ -103,36 +107,12 @@ const PAINT_PROPERTIES = [
   'text-decoration',
 ] as const;
 
-/** Layout properties an empty image stand-in needs to occupy the same box. */
-const IMAGE_BOX_PROPERTIES = [
-  'display', 'position', 'left', 'top', 'right', 'bottom', 'width', 'height',
-  'transform', 'transform-origin', 'pointer-events',
-] as const;
-
-/**
- * Clones `source` without starting an image request that can fail. Page
- * images are blob URLs that the viewer revokes as soon as they load. A copy
- * of a loaded image is served from the document's image cache, but a copy of
- * one still loading would request the URL again after it is revoked. Such an
- * image has no pixels yet, so its copy is an empty box of the same size.
- */
-function cloneWithoutImageLoads(source: Element, pairs: Array<[Element, Element]>): Element {
-  if (source instanceof HTMLImageElement && !(source.complete && source.naturalWidth > 0)) {
-    const box = source.ownerDocument.createElement('div');
-    for (const { name, value } of source.attributes) {
-      if (name !== 'src' && name !== 'srcset' && name !== 'alt' && name !== 'loading' && name !== 'decoding') {
-        box.setAttribute(name, value);
-      }
-    }
-    const computed = getComputedStyle(source);
-    for (const property of IMAGE_BOX_PROPERTIES) box.style.setProperty(property, computed.getPropertyValue(property));
-    pairs.push([source, box]);
-    return box;
-  }
+/** Deep-clones `source`, pairing every element with its copy in document order. */
+function clonePaired(source: Element, pairs: Array<[Element, Element]>): Element {
   const copy = source.cloneNode(false) as Element;
   pairs.push([source, copy]);
   for (const child of source.childNodes) {
-    copy.appendChild(child instanceof Element ? cloneWithoutImageLoads(child, pairs) : child.cloneNode(true));
+    copy.appendChild(child instanceof Element ? clonePaired(child, pairs) : child.cloneNode(true));
   }
   return copy;
 }
@@ -145,7 +125,7 @@ function cloneWithoutImageLoads(source: Element, pairs: Array<[Element, Element]
  */
 function inertCopy(page: HTMLElement): HTMLElement {
   const pairs: Array<[Element, Element]> = [];
-  const clone = cloneWithoutImageLoads(page, pairs) as HTMLElement;
+  const clone = clonePaired(page, pairs) as HTMLElement;
   for (const [source, copy] of pairs) {
     if (!(copy instanceof HTMLElement || copy instanceof SVGElement)) continue;
     const styled = copy === clone || [...copy.attributes].some(({ name }) => name.startsWith('data-'));
@@ -186,7 +166,7 @@ function copyCanvasPixels(pairs: ReadonlyArray<readonly [Element, Element]>): vo
 /** Copies an already inert bridge page, pixels included. */
 function copyBridgePage(page: HTMLElement): HTMLElement {
   const pairs: Array<[Element, Element]> = [];
-  const copy = cloneWithoutImageLoads(page, pairs) as HTMLElement;
+  const copy = clonePaired(page, pairs) as HTMLElement;
   copyCanvasPixels(pairs);
   return copy;
 }
@@ -201,6 +181,8 @@ export function captureViewerResizeSnapshot(root: ParentNode | null): ViewerResi
   if (!viewport || !content || viewport.clientWidth === 0 || viewport.clientHeight === 0) return null;
   const clip = scrollportRect(viewport);
   const overscan = clip.height * CAPTURE_OVERSCAN;
+  // The copies clone page images; keep their URLs valid while they show.
+  holdRasterUrls(RASTER_HOLD_MS);
   const pages = new Map<number, { rect: ViewerRect; clone: HTMLElement; size: { width: number; height: number } }>();
   for (const page of content.querySelectorAll<HTMLElement>(PAGE_SELECTOR)) {
     const pageIndex = Number(page.dataset.pageIndex);
@@ -355,6 +337,7 @@ export function startViewerResizeBridge(options: ViewerResizeBridgeOptions): Vie
     cancel,
     capturePainted() {
       if (finished) return null;
+      holdRasterUrls(RASTER_HOLD_MS);
       const pages = new Map<number, { rect: ViewerRect; clone: HTMLElement; size: { width: number; height: number } }>();
       for (const copy of stage.querySelectorAll<HTMLElement>(':scope > [data-viewer-resize-bridge-page]')) {
         const pageIndex = Number(copy.dataset.viewerResizeBridgePage);
