@@ -24,6 +24,10 @@ Open Placekeeper and choose a local PDF. Click a citation or another internal PD
 
 The default save creates an annotated copy. **Replace Original** is a separate, explicit action. If another app rewrites an open PDF, Placekeeper waits for a valid file and refreshes the document. It waits until active annotation edits finish, then carries over your reading position and annotations where it can. If Placekeeper cannot confidently reattach an annotation, it leaves it available for manual reattachment. See [Privacy and recovery](docs/privacy-and-recovery.md) for what stays local and how to recover drafts.
 
+## What's new in 0.3.4
+
+- **Smoother trays.** When the page is fitted (Fit Width, Fit Text or Fit Page), it now resizes and moves in step with a tray as it opens or closes, instead of jumping once the tray has finished moving.
+
 ## What's new in 0.3.3
 
 - **Read in Claude Desktop (experimental).** Open a local PDF in a Placekeeper view inside a Claude chat. Claude can use the open page and your selection as context, and search, read and navigate the document when you ask. Choose **File → Open in Claude** to start a chat about the open PDF. [Claude Desktop setup](docs/installation.md#claude-desktop-experimental)

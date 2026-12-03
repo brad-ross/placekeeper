@@ -140,11 +140,13 @@ import {
 } from '../reader/document-command-surface.js';
 import type { AccessibilityTransitionEffect } from './accessibility-transitions.js';
 import {
+  committedWorkspaceRunway,
   useWorkspaceFraming,
   type WorkspaceFraming,
   type WorkspaceOpenRequest,
 } from '../reader/use-annotation-tray-framing.js';
 import { useReaderOverlayGeometry } from '../reader/use-reader-overlay-geometry.js';
+import { ReaderResizeBridge } from './ReaderResizeBridge.js';
 import { usePassageEditorPlacement, type PassageEditorPlacement } from '../reader/use-passage-editor-placement.js';
 import {
   INITIAL_READER_SURFACE_STATE,
@@ -1621,6 +1623,21 @@ export function ReaderShell(props: ReaderShellProps) {
   const dockedRightWidth = effectiveReferenceLayout.kind !== 'narrow-unified' && rightSurfaceOpen
     ? effectiveReferenceLayout.rightWidth
     : null;
+  const readerDocumentRoot = useCallback(
+    () => workspaceFraming.stageRef.current?.querySelector<HTMLElement>('.reader-document') ?? null,
+    [workspaceFraming.stageRef],
+  );
+  const pendingWorkspaceRunway = useCallback(() => {
+    const stage = workspaceFraming.stageRef.current;
+    if (!stage) return { right: 0, bottom: 0 };
+    return committedWorkspaceRunway(
+      stage.getBoundingClientRect(),
+      [workspaceFraming.referenceSurfaceRef.current, workspaceFraming.toolsSurfaceRef.current]
+        .filter((surface): surface is HTMLElement => surface !== null),
+      stage.dataset.rightSurfaceOpen === 'true',
+    );
+  }, [workspaceFraming.stageRef, workspaceFraming.referenceSurfaceRef, workspaceFraming.toolsSurfaceRef]);
+  const openingFollowsFit = useCallback(() => openingWasFitToWidthRef.current, []);
   const fittedReadingFrameRef = useRef<{ stage: number; height: number; bottom: number; dock: number | null } | null>(null);
   useEffect(() => {
     // A page still at its last Fit Width scale follows window resizes and
@@ -1646,7 +1663,11 @@ export function ReaderShell(props: ReaderShellProps) {
         void refitCommand();
       }
     };
-    timer = setTimeout(refit, RESIZE_REFIT_DELAY_MS);
+    // Closing a docked tray is one discrete change, not a stream of resize
+    // events, so it fits without the resize debounce. The fit still waits
+    // for the tray's settled geometry; the resize bridge covers the slide.
+    const dockClosed = previous.dock !== null && dockedRightWidth === null && !stageResized && !heightResized;
+    timer = setTimeout(refit, dockClosed ? 0 : RESIZE_REFIT_DELAY_MS);
     return () => clearTimeout(timer);
   }, [stageWidth, stageHeight, bottomDockHeight, dockedRightWidth, props.viewer.viewerNavigation, refitCommand]);
   const beforeViewerAction = async () => {
@@ -2153,6 +2174,19 @@ export function ReaderShell(props: ReaderShellProps) {
         onRedo={() => { commandSurface.invoke('redo'); }}
         onNavigateBack={() => { commandSurface.invoke('navigate-back'); }}
         onNavigateForward={() => { commandSurface.invoke('navigate-forward'); }}
+      />
+      <ReaderResizeBridge
+        layout={{
+          toolsOpen: toolsSurfaceOpen,
+          narrow: effectiveReferenceLayout.kind === 'narrow-unified',
+          dock: referenceLayout.referenceDock,
+          dockedRightWidth,
+          bottomDockHeight,
+        }}
+        navigation={props.viewer.viewerNavigation}
+        documentRoot={readerDocumentRoot}
+        runway={pendingWorkspaceRunway}
+        openingFollowsFit={openingFollowsFit}
       />
       <div
         ref={workspaceFraming.stageRef}

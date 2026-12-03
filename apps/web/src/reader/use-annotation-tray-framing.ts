@@ -47,7 +47,7 @@ function workspaceSurfaceIsOpen(surface: HTMLElement): boolean {
     || surface.dataset.toolsWorkspaceOpen === 'true';
 }
 
-function committedWorkspaceRunway(
+export function committedWorkspaceRunway(
   stage: Pick<DOMRect, 'width' | 'height'>,
   surfaces: readonly HTMLElement[],
   rightDockOpen: boolean,
