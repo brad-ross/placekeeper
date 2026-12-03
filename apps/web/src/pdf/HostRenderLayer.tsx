@@ -4,7 +4,7 @@ import { RenderLayer, useRenderCapability } from '@embedpdf/plugin-render/react'
 import { useEffect, useState, type ComponentProps } from 'react';
 import type { ViewerResourcePolicy } from './embedpdf-viewer.js';
 import { combinePageRotation } from './owned-overlay.js';
-import { revokeRasterUrl } from './raster-url-lifetime.js';
+import { VIEWER_RASTER_ATTRIBUTE, revokeRasterUrl } from './raster-url-lifetime.js';
 
 /** Codex permits data images, but does not permit Blob image URLs. */
 export function subscribeNativeRaster(
@@ -114,5 +114,5 @@ export function HostRenderLayer({ resourceHost, documentId, pageIndex, scale, dp
       ? subscribeNativeRaster(task, url => setImage({ url, key, order: browserImages.retain(ignore).order }))
       : subscribeBrowserRaster(task, (url, release) => setImage({ url, key, order: browserImages.retain(release).order }));
   }, [provides, documentId, pageIndex, actualScale, actualDpr, rotation, refreshVersion, resourceHost, key, browserImages]);
-  return image?.key === key ? <img src={image.url} {...props} onLoad={onLoad} style={{ width: '100%', height: '100%', ...style }} /> : null;
+  return image?.key === key ? <img src={image.url} {...props} {...{ [VIEWER_RASTER_ATTRIBUTE]: '' }} onLoad={onLoad} style={{ width: '100%', height: '100%', ...style }} /> : null;
 }

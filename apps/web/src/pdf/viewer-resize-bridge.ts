@@ -11,7 +11,7 @@
  * page has reached its fitted scale.
  */
 
-import { holdRasterUrls } from './raster-url-lifetime.js';
+import { VIEWER_RASTER_ATTRIBUTE, holdRasterUrls } from './raster-url-lifetime.js';
 
 export interface ViewerRect {
   readonly left: number;
@@ -107,8 +107,53 @@ const PAINT_PROPERTIES = [
   'text-decoration',
 ] as const;
 
-/** Deep-clones `source`, pairing every element with its copy in document order. */
+/** Layout properties an image's canvas stand-in needs to occupy the same box. */
+const IMAGE_BOX_PROPERTIES = [
+  'display', 'position', 'left', 'top', 'right', 'bottom', 'width', 'height',
+  'transform', 'transform-origin', 'object-fit', 'pointer-events',
+] as const;
+
+/**
+ * A canvas holding an image's decoded pixels, in the image's box. Images other
+ * than page rasters (annotation appearances, for example) revoke their blob
+ * URL once loaded, and some hosts would request a cloned image's URL again.
+ * These images are small, so copying their pixels is cheap.
+ */
+function imageStandIn(source: HTMLImageElement): HTMLCanvasElement {
+  const canvas = source.ownerDocument.createElement('canvas');
+  for (const { name, value } of source.attributes) {
+    if (name !== 'src' && name !== 'srcset' && name !== 'alt' && name !== 'loading' && name !== 'decoding') {
+      canvas.setAttribute(name, value);
+    }
+  }
+  const computed = getComputedStyle(source);
+  for (const property of IMAGE_BOX_PROPERTIES) canvas.style.setProperty(property, computed.getPropertyValue(property));
+  if (source.complete && source.naturalWidth > 0 && source.naturalHeight > 0) {
+    canvas.width = source.naturalWidth;
+    canvas.height = source.naturalHeight;
+    try {
+      canvas.getContext('2d')?.drawImage(source, 0, 0);
+    } catch {
+      // An undecodable image leaves its copy blank for one transition.
+    }
+  } else {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+  return canvas;
+}
+
+/**
+ * Deep-clones `source`, pairing every element with its copy in document
+ * order. Page rasters are cloned as images (their URLs are held while a copy
+ * shows); any other image becomes a canvas copy of its pixels.
+ */
 function clonePaired(source: Element, pairs: Array<[Element, Element]>): Element {
+  if (source instanceof HTMLImageElement && !source.hasAttribute(VIEWER_RASTER_ATTRIBUTE)) {
+    const standIn = imageStandIn(source);
+    pairs.push([source, standIn]);
+    return standIn;
+  }
   const copy = source.cloneNode(false) as Element;
   pairs.push([source, copy]);
   for (const child of source.childNodes) {
@@ -136,6 +181,7 @@ function inertCopy(page: HTMLElement): HTMLElement {
       }
     }
     for (const { name } of [...copy.attributes]) {
+      if (name === VIEWER_RASTER_ATTRIBUTE) continue;
       if (name === 'id' || name === 'tabindex' || name === 'role' || name.startsWith('data-') || name.startsWith('aria-')) {
         copy.removeAttribute(name);
       }

@@ -6,6 +6,9 @@
  */
 type Revoke = (url: string) => void;
 
+/** Marks a page raster image, whose URL a copy can keep valid by holding it. */
+export const VIEWER_RASTER_ATTRIBUTE = 'data-viewer-raster';
+
 let heldUntil = 0;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 const deferred = new Map<string, Revoke>();
