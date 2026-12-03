@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createBrowserRasterOwner, subscribeBrowserRaster, subscribeNativeRaster } from '../src/pdf/HostRenderLayer.js';
+import { holdRasterUrls, revokeRasterUrl } from '../src/pdf/raster-url-lifetime.js';
 
 describe('native raster image source', () => {
   it('publishes a data image only while its render is current and cancels pending conversion', () => {
@@ -119,5 +120,29 @@ describe('browser raster image source', () => {
     rendered(new Blob());
     expect(urls.createObjectURL).toHaveBeenCalledOnce();
     expect(publish).toHaveBeenCalledOnce();
+  });
+});
+
+describe('raster URL hold', () => {
+  it('revokes immediately without a hold and defers revocation until a hold ends', () => {
+    vi.useFakeTimers();
+    try {
+      const revoke = vi.fn();
+      revokeRasterUrl('blob:a', revoke);
+      expect(revoke).toHaveBeenCalledWith('blob:a');
+      revoke.mockClear();
+
+      holdRasterUrls(1000);
+      revokeRasterUrl('blob:b', revoke);
+      vi.advanceTimersByTime(600);
+      // A later copy extends the hold.
+      holdRasterUrls(1000);
+      vi.advanceTimersByTime(500);
+      expect(revoke).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(600);
+      expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:b');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

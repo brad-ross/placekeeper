@@ -513,6 +513,10 @@ for (const scrollbarWidth of [null, 15]) {
 
 for (const mode of ['width', 'text'] as const) {
   test(`scales a fitted page in step with the workspace tray (fit ${mode})`, async ({ page }) => {
+    // The copy must not request page images again: the viewer revokes their
+    // blob URLs once they load.
+    const failedRequests: string[] = [];
+    page.on('requestfailed', request => failedRequests.push(request.url()));
     await openBook(page);
     await page.setViewportSize({ width: 1400, height: 900 });
     await fit(page, mode);
@@ -588,6 +592,7 @@ for (const mode of ['width', 'text'] as const) {
     await expect(page.locator('.reader-document [data-viewer-framing-content]')).not.toHaveCSS('opacity', '0');
     // The copy handed over because the fit landed, not because it timed out.
     expect(['landed', 'corrected']).toContain(await page.evaluate(() => document.documentElement.dataset.viewerResizeBridgeEnd));
+    expect(failedRequests.filter(url => url.startsWith('blob:'))).toEqual([]);
   });
 }
 
