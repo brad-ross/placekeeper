@@ -239,10 +239,14 @@ for (const { width, surface } of [{ width: 1280, surface: 'right' }, { width: 62
         await expect(scrollport).toHaveCSS('padding-left', '10px');
         await expect(scrollport).toHaveCSS('padding-right', '10px');
         await expect.poll(async () => (await document.boundingBox())!.width).toBe((await stage.boundingBox())!.width);
-        // Settle at the right edge so horizontal overflow can't show its scroll cue.
-        await scrollport.evaluate(element => { element.scrollLeft = element.scrollWidth; });
-        await expect.poll(() => scrollport.locator('.pdf-workspace__scrollbar-backing')
-          .evaluate(element => getComputedStyle(element, '::after').display)).toBe('none');
+        // Settle at the right edge so horizontal overflow can't show its scroll
+        // cue. The closing refit can still reposition the page after the tray
+        // has closed, so return to the edge on every poll.
+        await expect.poll(async () => {
+          await scrollport.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+          return scrollport.locator('.pdf-workspace__scrollbar-backing')
+            .evaluate(element => getComputedStyle(element, '::after').display);
+        }).toBe('none');
       };
       await expectClosedFraming();
       await toggle.click();
