@@ -555,5 +555,6 @@ body:has(.electron-reader-shell) .top-bar-menu__surface {
 .electron-reader-shell[data-native-platform="darwin"] .reader-chrome {
   --reader-chrome-height: 52px;
   padding-left: calc(32px + 60px / var(--electron-interface-scale, 1));
-  padding-right: 16px;
+  /* Match the tray toggles' top inset, as the traffic lights do on the left. */
+  padding-right: calc((var(--reader-chrome-height) - 32px) / 2);
 }
